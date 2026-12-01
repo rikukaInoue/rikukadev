@@ -1,0 +1,225 @@
+---
+title: "React Router framework modeで正規表現ルーティングを試す"
+date: 2026-12-01
+tags: ["React Router", "ルーティング", "OSS", "試作"]
+description: "React Router 8.4.0 は data mode に限ってパラメータの正規表現検証(unstable_validateParams)を入れたが、framework mode では使えない。公式の議論を追い、フォークの上で framework mode まで通して SSR・single fetch・クライアント遷移・lazy discovery・Vite dev の 5 経路で実測した記録。RegExp を manifest に載せる方法、preload の位置、Vite の事前バンドルで起きるモジュール二重化まで。"
+---
+
+## TL;DR
+
+1. React Router v6 で消えた「パスに正規表現」は、**8.4.0 で別の形で戻った**。パス構文はそのままに、
+   ルートに `unstable_validateParams: { id: /^\d+$/ }` を付けると、合わない値は不一致として
+   **次のルートへ落ちる**。ただし data mode 限定で、framework mode(`routes.ts`)では使えない
+2. framework mode に足りないのは新しいマッチャーではなく、**設定から manifest を通って runtime に届く経路**。
+   フォークの上で 10 ファイル・145 行を足したら通った
+3. SSR / single fetch / クライアント遷移 / lazy discovery / Vite dev の 5 経路で、
+   「合わない値は次のルートへ落ちる」ことを headless Chromium で確認した。つまずきは 2 点で、
+   どちらも「matcher を使う前に preload が済んでいるか」に帰着する
+4. `/a_hoge` のような接頭辞つき ID は、部分セグメント(`a_:name`)では書けない(data mode でも同じ)。
+   `:slug` で受けて `^a_[a-z]+$` を要求する形になる
+
+## 公式の議論を追う
+
+v5 では `path="/(wines|whiskeys)/:id"` のように書けました。v6 でこれが消え、
+Discussion [#9844「Allow more regex for paths」](https://github.com/remix-run/react-router/discussions/9844)
+が 2021 年から開いたままになっていました。メンテナの立場は長く「検証は loader でやって 404 を返す」でした。
+
+動いたのは 2026 年 8 月です。メンテナ自身が方針を出し、PR
+[#15298](https://github.com/remix-run/react-router/pull/15298) が 9 月に 8.4.0 としてリリースされ、
+#9844 は閉じられました。方針は 2 つに分かれます。
+
+- **パス構文に正規表現を入れない。** 内部のマッチャーを `@remix-run/route-pattern` に置き換える
+  (`future.unstable_routePatternMatching`)。既存のパス構文はそのまま動く
+- **検証は別フィールドで。** `unstable_validateParams` にパラメータ名と `RegExp` の対応を書く
+
+```ts
+import { createBrowserRouter } from "react-router";
+import { unstable_preloadRoutePattern } from "react-router/route-pattern";
+
+unstable_preloadRoutePattern();
+
+const router = createBrowserRouter(
+  [{
+    path: "/:food/:drink",
+    unstable_validateParams: {
+      food: /^(meats|cheeses)$/,
+      drink: /^(beers|sakes)$/,
+    },
+  }],
+  { future: { unstable_routePatternMatching: true } },
+);
+```
+
+loader で 404 を返す方式と決定的に違うのは、**検証に失敗したルートは「一致しなかった」扱いになり、
+次のルートのマッチングが続く**ことです。`/:lang/...` と `/:category/...` を同じ位置に並べて、
+`lang` を `^(en|ja)$` で絞る、という書き方がようやく成立します。
+
+ただし公式ドキュメントの future flags のページには **Framework: Not available** と明記されています。
+`routes.ts` の `route()` にこのオプションは無く、`react-router.config.ts` の future にもフラグがありません。
+framework mode へ持ち込む issue も、この時点では立っていませんでした。
+
+## framework mode に足りないもの
+
+ソースを追うと、足りないのはマッチャーではなく経路でした。framework mode では、ルートの定義が
+`routes.ts` → ビルド時の manifest → サーバーの static handler とブラウザの router、という順に流れます。
+既存のオプション `caseSensitive` がこの道を通っているので、同じ道を辿らせれば済みます。
+
+```mermaid
+graph LR
+    A["routes.ts<br/>route(path, file, { unstable_validateParams })"] --> B["dev の RouteManifest<br/>RegExp を { source, flags } に直列化"]
+    B --> C["Vite プラグインの書き出し 4 箇所<br/>サーバービルド / ブラウザ manifest / dev manifest / dev routes"]
+    C --> D["サーバー<br/>createStaticHandlerDataRoutes で RegExp に復元"]
+    C --> E["クライアント<br/>createClientRoutes で RegExp に復元<br/>(初期 hydration と lazy discovery の両方)"]
+    E --> F["HydratedRouter<br/>preload → createRouter に future を渡す"]
+```
+
+| 層 | 触ったファイル | やること |
+|---|---|---|
+| 設定 | `react-router-dev/config/routes.ts` | `RouteConfigEntry` と valibot のスキーマ、`route()` の許可キーに追加 |
+| 設定 | `react-router-dev/config/config.ts` | `react-router.config.ts` の future に `unstable_routePatternMatching` を追加 |
+| ビルド | `react-router-dev/vite/plugin.ts` | manifest を書き出す 4 箇所に新フィールドを足す |
+| サーバー | `react-router/lib/server-runtime/routes.ts` | manifest から data route を作るときに `RegExp` へ復元 |
+| クライアント | `react-router/lib/dom/ssr/routes.tsx` | `createClientRoutes` の 2 箇所で復元 |
+| クライアント | `react-router/lib/dom-export/hydrated-router.tsx` | フラグを `createRouter` に渡し、その前に preload |
+
+設計上の論点は 1 つだけで、**RegExp は JSON に載らない**ことです。manifest は JSON として書き出されるので、
+`{ source, flags }` に分解して書き、復元側で `new RegExp(source, flags)` に戻しました。
+`flags` まで往復しているかは、`i` フラグを付けた `/cheeses/SAKES` が通るかで確かめられます。
+
+## 試作と実測
+
+フォーク([rikukaInoue/react-router](https://github.com/rikukaInoue/react-router) の
+`feat/framework-validate-params`)で上の経路を足し、検証アプリを置きました。
+
+```ts
+// react-router.config.ts
+export default {
+  future: { unstable_routePatternMatching: true },
+} satisfies Config;
+
+// app/routes.ts
+export default [
+  index("routes/_index.tsx"),
+  route(":food/:drink", "routes/menu.tsx", {
+    unstable_validateParams: {
+      food: /^(meats|cheeses)$/,
+      drink: /^(beers|sakes)$/i,
+    },
+  }),
+  route("*", "routes/fallback.tsx"),   // 落ちた先
+] satisfies RouteConfig;
+```
+
+本番ビルドを `react-router-serve` で、開発時の経路を `react-router dev` で起動し、
+ブラウザ側は Playwright の headless Chromium で操作しました。
+
+| 経路 | 入力 | 結果 |
+|---|---|---|
+| SSR(document) | `/meats/beers` | menu |
+| SSR | `/fruits/beers`(food が不一致) | fallback |
+| SSR | `/cheeses/SAKES`(`i` フラグ) | menu |
+| SSR | `/meats/wine`(drink が不一致) | fallback |
+| SSR | `/cheeses/beers/extra`(セグメント数) | fallback |
+| single fetch | `/fruits/beers.data` | fallback の loader が応答 |
+| クライアント遷移 | Link 3 本 + `router.navigate` | document の読み込みは初回 1 回だけ。遷移先は menu / fallback / menu / fallback |
+| lazy discovery | `/__manifest?paths=…` が 2 回 | 後から patch されたルートの `unstable_validateParams` が `RegExp` に戻っていた |
+| Vite dev | 同じ 4 遷移 | 本番ビルドと同じ結果 |
+
+既存の単体テスト 190 件(route-pattern のマッチング、lazy、dev の route config と styles)と
+両パッケージの typecheck は成功しています。
+
+### `/a_hoge` のような接頭辞つき ID
+
+実務でよくあるのは、`/a_hoge` や `/u_1234` のように**接頭辞で種類を区別する 1 セグメントの ID** です。
+最初は route-pattern の部分セグメント(`a_:name`)で書けると思っていました。メンテナも #9844 で
+「partial segment params(`/:package/v:version`)も使えるようになる」と書いています。
+ところが試すと `/a_hoge` は catch-all に落ちました。
+
+原因は React Router 側の変換です。パスを route-pattern の文法に直す関数は、
+**セグメントの先頭が `:` のときだけ**パラメータとして扱い、それ以外のセグメントは文字どおりの文字列に
+エスケープします。`a_:name` は「`a_:name` という文字列」になります。これは framework mode の制約ではなく、
+8.5 の data mode でも同じです(`createMemoryRouter` に `/:package/v:version` を渡しても `/react/v8` は一致しません)。
+既存のパス構文との互換を守るための変換なので、意図した挙動でしょう。
+
+なので `/a_hoge` は、**セグメント全体をパラメータで受けて、正規表現で接頭辞を要求する**形になります。
+
+```ts
+route(":slug", "routes/prefixed.tsx", {
+  unstable_validateParams: { slug: /^a_[a-z]+$/ },
+}),
+route("items/:slug", "routes/item.tsx", {
+  unstable_validateParams: { slug: /^a_[a-z0-9]+$/ },
+}),
+```
+
+```ts
+// routes/prefixed.tsx
+export function loader({ params }: Route.LoaderArgs) {
+  return { slug: params.slug, name: params.slug.slice(2) }; // 接頭辞は loader で外す
+}
+```
+
+| 入力 | 結果 |
+|---|---|
+| `/a_hoge` | prefixed(`name=hoge`) |
+| `/a_HOGE` | fallback(大文字は正規表現に合わない) |
+| `/b_hoge` | fallback(接頭辞が違う) |
+| `/a_` | fallback(接頭辞だけ) |
+| `/items/a_hoge`、`/items/a_h0ge` | item |
+| `/items/b_hoge` | fallback |
+
+SSR とクライアント遷移(`router.navigate`)の両方で同じ結果でした。接頭辞が違う URL は
+同じ位置の別ルート(たとえば `:slug` を `^u_\d+$` で絞ったユーザー用のルート)へ落とせるので、
+v5 の `/(a|u)_:id` に近い書き方が、正規表現をパスから分離した形で戻ってきたことになります。
+
+## つまずいた 2 点
+
+どちらも「matcher を使う前に preload が済んでいるか」の問題でした。
+`unstable_preloadRoutePattern()` はモジュールの変数に matcher のクラスを入れるだけの関数で、
+router はその変数を読みます。
+
+**1. preload の位置。** 最初は `createRouter` の直前で preload していました。ところがクライアントでは、
+その前の `getHydrationData` も matcher を作ります。そこで「preload を呼べ」という例外が出ました。
+preload を `createClientRoutes` より前に移して解決です。framework mode では router の生成を
+`HydratedRouter` が握っているので、利用者に `entry.client` で preload を書かせるのではなく、
+フラグを見て自動で呼ぶ形にしました。サーバー側も `createRequestHandler` が `build.future` を見て同じことをします。
+
+**2. Vite dev でモジュールが二重になる。** 本番ビルドは通るのに、dev サーバーだけ同じ例外が出ました。
+React Router の Vite プラグインは、router の二重化を防ぐために `react-router` と `react-router/dom` を
+`optimizeDeps.include` と `resolve.dedupe` に入れています。そこに `react-router/route-pattern` が無いため、
+事前バンドルされた側とされない側で preload モジュールが 2 つになり、preload が書く変数と router が読む変数が
+別物になっていました。2 つのリストに足して解決です。
+
+2 点目は framework mode 固有ではありません。data mode でもこのプラグインを使う構成なら同じことが起きうるので、
+上流に出すなら独立した修正として切り出せます。
+
+## 検証スクリプト側の誤り
+
+結果の表を取るときに、1 つ誤りを踏みました。Playwright のスクリプトがクリック後に `h1[data-route]` を
+待っていたのですが、前のページの h1 がまだ残っているので即座に通り、**1 つずれた結果**を読んでいました。
+最初の出力は「無効な値でも menu」に見え、実装のバグを疑いました。URL と h1 の内容が切り替わるまで待つ形に
+直してから取り直したのが上の表です。検証コードの待ち方が甘いと、実装が正しくても間違った結論を出します。
+
+## まだ無いもの、上流に出すなら
+
+- **bundle サイズ。** `HydratedRouter` が preload を静的 import するので、フラグ OFF でも matcher が
+  クライアントに同梱されます。data mode が明示的な preload 関数を用意したのは tree-shaking のためなので、
+  上流に出すなら「フラグ ON のときだけ Vite 側で差し込む」形に変える余地があります
+- **フラグ OFF で `unstable_validateParams` を書いた設定**は、いまは検知されずに無視されます。
+  設定の読み込み時に警告するべきです
+- **dev の CSS 収集**は旧マッチャーで行われるため、validateParams で落ちたルートの CSS が
+  dev で余分に含まれることがあります(表示には影響しません)
+- **integration テスト**は未作成です。リポジトリの流儀だと、フラグ ON と OFF で 1 本ずつ要ります
+- **Proposal**は立てていません。メンテナは「data mode only at the moment」と書いているので、
+  framework mode 対応は想定内のはずで、出すなら #9844 と #15298 を参照して
+  「`route()` のオプションに `unstable_validateParams` を」という形が通りやすいと思います
+
+## いま framework mode でやるなら
+
+8.5 時点の公式の答えは変わらず、`:slug` で受けて loader で検証し、`throw data(null, { status: 404 })` です。
+「次のルートへ落とす」ことはできませんが、不正な値を 404 にするだけなら十分です。
+
+この記事の試作が示したのは、framework mode 対応に技術的な壁は無く、残っているのは経路の接続と
+上の 5 点の仕上げだということです。リポジトリは
+[rikukaInoue/react-router](https://github.com/rikukaInoue/react-router/tree/feat/framework-validate-params)、
+元の議論は [#9844](https://github.com/remix-run/react-router/discussions/9844) です。
