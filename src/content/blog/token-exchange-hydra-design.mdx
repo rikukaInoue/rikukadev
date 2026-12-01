@@ -1,0 +1,284 @@
+---
+title: "Token Exchange が今になって必要になった理由と、Hydra で組む設計案"
+date: 2026-12-01
+tags: ["OAuth", "Token Exchange", "Hydra", "AIエージェント", "MCP"]
+description: "AI エージェントがユーザーの代わりに社内 API を呼ぶようになり、「誰のための処理か」と「誰が動いているか」を分けて運ぶ OAuth 2.0 Token Exchange（RFC 8693）が急に必要になってきた。その背景を整理したうえで、RFC 8693 に対応していない Ory Hydra を使い続けたまま、自作の STS と jwt-bearer grant で Token Exchange を組む設計案を書く。"
+---
+
+## はじめに
+
+Ory Kratos（ユーザー管理・ログイン）と Ory Hydra（OAuth2 / OIDC サーバー）で社内向けの認証基盤を作る、という前提で設計を考えていたときの話です。
+
+ログインと、サービス間の [Client Credentials](/blog/client-credentials-service-to-service/) までは Hydra で素直に組めます。ところが要件を洗い出すと、そのどちらにも当てはまらない呼び出しが出てきました。**AI エージェントがユーザーの代わりに社内 API を呼ぶ**ケースです。
+
+これを標準的に扱う仕様が **OAuth 2.0 Token Exchange（RFC 8693）** です。RFC になったのは 2020 年で、新しい仕様ではありません。それがここ 1〜2 年で急に「要るもの」になってきました。この記事では、まずその背景を整理し、そのうえで **RFC 8693 に標準では対応していない Hydra を使い続けたまま、Token Exchange を組む設計案**を書きます。
+
+先に結論を書くと、こうなりました。
+
+- RFC 8693 の窓口は**自作の STS（Security Token Service）** が受け持つ
+- トークンを発行するのは**引き続き Hydra だけ**にする。STS は Hydra が対応している **jwt-bearer grant（RFC 7523）** でトークンを取りに行く
+- 委任の情報（`act` クレーム）は Hydra の **token hook** で載せる
+
+なお、これは検討段階の設計案です。Hydra の挙動で確かめきれていない点があり、それは最後に「PoC で確認すること」としてまとめています。
+
+## なぜ今 Token Exchange なのか
+
+### 「誰のための処理か」と「誰が動いているか」がずれ始めた
+
+これまでの社内システムで出てくる呼び出しは、ほぼ次の 2 種類でした。
+
+| 呼び出し | 誰のための処理か | 誰が動いているか | 使うもの |
+|---|---|---|---|
+| ユーザーがブラウザやアプリから操作する | ユーザー | ユーザー（が操作するアプリ） | 認可コード + PKCE |
+| バッチやサービスが自分の権限で動く | サービス自身 | サービス自身 | Client Credentials |
+
+どちらも「誰のための処理か」と「誰が動いているか」が一致しています。だからトークンに主体を 1 つ（`sub`）載せれば足りていました。
+
+AI エージェントが入ると、この 2 つが分かれます。ユーザーが「先月の出張経費を下書きしておいて」と頼み、エージェントが経費精算 API を呼ぶとき、**処理はユーザーのためのものですが、実際に API を叩いているのはエージェント**です。RFC 8693 の言葉では、前者を **subject**、後者を **actor** と呼びます。
+
+マイクロサービスでも同じずれは昔からありました。注文サービスがユーザーの注文を処理するために在庫サービスを呼ぶ、というケースです。ただ、これまでは「内部ネットワークだから」と、ユーザーの ID をヘッダーで渡すくらいで済ませることが多かったと思います。エージェントは社外のモデルやツールとつながり、プロンプトインジェクションで想定外の動きもします。**内部だから信頼する、が通じない actor** が出てきたことで、このずれを曖昧なままにしておけなくなりました。
+
+### 素朴な実装は「ユーザーのトークンを回す」になる
+
+何も考えずに作ると、エージェントは**ユーザーから受け取ったトークンをそのまま下流の API に流す**ことになります（token passthrough）。動きはしますが、次の問題があります。
+
+| 問題 | 内容 |
+|---|---|
+| 権限が広すぎる | 1 つのトークンで、全サービスに対してユーザーの全権限が使えてしまう |
+| 漏洩時の被害が大きい | どこか 1 か所で漏れると、すべての下流サービスに使われてしまう |
+| audience が検証できない | 下流サービスは「自分宛てのトークンか」を判断できない |
+| 誰が操作したのかわからない | ログにはユーザー本人しか残らず、エージェント経由の操作か区別できない |
+
+最後の 1 つが、エージェントでは特に効いてきます。「承認」のような取り返しのつかない操作は、人間が直接やったときだけ許したい。ところがトークンにユーザーしか載っていなければ、下流は人間の操作かエージェントの操作かを区別できません。
+
+### MCP の仕様が passthrough を禁止した
+
+この流れをはっきりさせたのが **MCP（Model Context Protocol）** です。AI エージェントが外部ツールを呼ぶための共通プロトコルで、その認可仕様は OAuth をベースにしています。仕様のセキュリティのベストプラクティスで、**token passthrough は明示的に禁止**されています。MCP サーバーは自分宛てに発行されたトークンだけを受け取り、下流を呼ぶときは下流宛ての別のトークンを使わなければなりません。
+
+「受け取ったトークンを別の宛先用のトークンに取り替える」は、まさに Token Exchange がやることです。さらに IETF では、企業の IdP がエージェントと SaaS の接続を管理する **Identity Assertion JWT Authorization Grant（ID-JAG、Cross App Access とも）** のドラフトが進んでいて、これも内部で Token Exchange を使います。エージェントまわりの仕様が、Token Exchange を部品として前提にし始めた、というのが今の状況です。
+
+### Client Credentials では代わりにならない
+
+「エージェントもサービスの一種なので、Client Credentials でよいのでは」とも考えました。ただ、Client Credentials で発行されるのは**サービス自身のトークン**で、ユーザーの文脈が失われます。下流は「どのユーザーのデータを触ってよいか」を判断できず、結局エージェントに全ユーザー分の権限を持たせることになります。夜間バッチのようにユーザーの文脈がない処理には Client Credentials で十分ですが、「ユーザーの代わりに」動く処理には使えません。
+
+## Token Exchange で何が変わるか
+
+Token Exchange では、エージェントは下流を呼ぶ前に **STS（Security Token Service）** に「このユーザーのトークンと、自分のトークンを渡すので、経費精算 API 宛てのトークンをください」と頼みます。
+
+```http
+POST /token HTTP/1.1
+Host: sts.internal
+Content-Type: application/x-www-form-urlencoded
+
+grant_type=urn:ietf:params:oauth:grant-type:token-exchange
+&subject_token=eyJ...（ユーザーのトークン）
+&subject_token_type=urn:ietf:params:oauth:token-type:access_token
+&actor_token=eyJ...（エージェント自身のトークン）
+&actor_token_type=urn:ietf:params:oauth:token-type:access_token
+&audience=https://expense.internal
+&scope=expense.read expense.draft
+```
+
+返ってくるトークンは、次の性質を持ちます。
+
+- **宛先が 1 つに絞られる**：`aud` が経費精算 API だけになり、他のサービスでは使えない
+- **権限が絞られる**：スコープは要求した分だけで、元のトークンより広がらない
+- **委任が明示される**：`act` クレームに「エージェントが代わりに動いている」ことが載る
+- **寿命が短い**：数分で切れる
+
+```json
+{
+  "sub": "user:1234",
+  "aud": ["https://expense.internal"],
+  "scope": "expense.read expense.draft",
+  "act": { "sub": "agent:chatbot" }
+}
+```
+
+`act` が載っていれば、下流は「`act` があるときは閲覧と下書きまで、承認は `act` がない（人間が直接操作した）ときだけ」と判断できます。委任が多段になったときは `act` をネストさせ、経路をすべて残せます。
+
+```json
+"act": {
+  "sub": "agent:calendar-subagent",
+  "act": { "sub": "agent:chatbot" }
+}
+```
+
+外側が直近の actor です。メインのエージェントがサブエージェントに仕事を任せた、という経路がそのまま読めます。
+
+`actor_token` を付けずに交換すると、RFC 8693 では**なりすまし（impersonation）**になります。actor が記録されず、交換後のトークンはユーザー本人のものと区別できません。今回の設計では、委任（`actor_token` あり）だけを許可します。
+
+## Hydra で組む場合の問題
+
+ここからが設計の話です。前提として、IdP は Kratos + Hydra から動かせません。そして **Hydra は RFC 8693 に標準では対応していません**。Keycloak は Token Exchange に標準で対応していますが、IdP を移行する選択肢は今回はありません。
+
+一方で Hydra は **jwt-bearer grant（RFC 7523）** には対応しています。これは「信頼している発行者が署名した JWT（assertion）を渡すと、その JWT の `sub` のアクセストークンが返ってくる」という grant です。Hydra には、どの発行者のどの鍵を信頼するかを **trust relationship** として登録しておきます。
+
+つまり Hydra は「Token Exchange の受付」はできませんが、「署名済みの assertion と引き換えに、任意のユーザーのトークンを発行する」ことはできます。この 2 つの間を自作の STS で埋める、というのが今回の設計です。
+
+## 設計案：STS + Hydra の jwt-bearer grant
+
+### 全体構成
+
+```mermaid
+flowchart LR
+    U[ユーザー] -->|ログイン| K[Kratos]
+    K --- H[Hydra]
+    U -->|認可コード + PKCE| A[エージェント]
+    H -->|ユーザーのトークン| A
+
+    A -->|"① RFC 8693 リクエスト<br/>subject_token + actor_token"| S[STS（自作）]
+    S -->|"② 委任ポリシーの確認"| KT[Ory Keto]
+    S -->|"③ jwt-bearer grant<br/>（署名済み assertion）"| H
+    H -->|"④ token hook"| HK[Hook]
+    H -->|"⑤ 下流宛てのトークン"| S
+    S -->|交換後のトークン| A
+    A -->|Bearer| D[下流サービス]
+    D -.->|JWKS で検証| H
+```
+
+| コンポーネント | 役割 |
+|---|---|
+| Kratos | ユーザーの認証と ID 管理 |
+| Hydra | OAuth2 / OIDC サーバー。**トークンを発行するのは Hydra だけ** |
+| STS（自作） | RFC 8693 のエンドポイント。入力トークンを検証し、ポリシーを確認して、Hydra の jwt-bearer grant で交換後のトークンを取りに行く |
+| Token hook | Hydra から呼ばれ、assertion の内容をもとに `act` などのクレームを追加する。STS の中に同居させてもよい |
+| Ory Keto | 委任ポリシー（どの actor が、どの subject の代わりに、どの audience を呼べるか）を持つ |
+| 下流サービス | Hydra の JWKS でトークンを検証し、`aud`・`scope`・`act` で認可を判断する |
+
+**発行者を Hydra 1 つに保つ**のがこの案の要点です。下流サービスは、ユーザーが直接呼んだトークンも、交換後のトークンも、同じ Hydra の JWKS で検証できます。
+
+### フロー
+
+```mermaid
+sequenceDiagram
+    participant A as エージェント
+    participant S as STS
+    participant KT as Keto
+    participant H as Hydra
+    participant HK as Token hook
+    participant D as 下流サービス
+
+    A->>S: POST /token（token-exchange）<br/>subject_token, actor_token, audience, scope
+    S->>S: 両トークンを Hydra の JWKS で検証<br/>（iss / exp / aud）
+    S->>KT: actor は subject の代わりに audience を呼べるか
+    KT-->>S: allowed
+    S->>S: assertion を作成して署名
+    S->>H: POST /oauth2/token<br/>grant_type=jwt-bearer, assertion
+    H->>H: trust relationship で assertion を検証
+    H->>HK: token hook（assertion を含む）
+    HK-->>H: act クレームを返す
+    H-->>S: アクセストークン（aud=下流）
+    S-->>A: RFC 8693 形式のレスポンス
+    A->>D: Authorization: Bearer ...
+    D->>D: JWKS で検証し、aud / scope / act を確認
+```
+
+STS が Hydra に渡す assertion は次のような形です。
+
+```json
+{
+  "iss": "https://sts.internal",
+  "sub": "user:1234",
+  "aud": "https://hydra.internal/oauth2/token",
+  "iat": 1764590000,
+  "exp": 1764590060,
+  "jti": "b1f0...",
+  "target_aud": "https://expense.internal",
+  "act": { "sub": "agent:chatbot" }
+}
+```
+
+assertion の寿命は 60 秒程度に短くし、`jti` で再利用を防ぎます。Hydra が assertion の `act` をそのままアクセストークンに写してくれるわけではないので、token hook で assertion から `act` を取り出し、アクセストークンのクレームとして返します。
+
+下流に届くトークンはこうなります。
+
+```json
+{
+  "iss": "https://hydra.internal/",
+  "sub": "user:1234",
+  "aud": ["https://expense.internal"],
+  "client_id": "sts",
+  "scope": "expense.read expense.draft",
+  "exp": 1764590300,
+  "act": { "sub": "agent:chatbot" }
+}
+```
+
+`client_id` は STS になる点に注意が要ります。Hydra から見ると、トークンを取りに来たクライアントは STS だからです。**実際に操作したのが誰かは `client_id` ではなく `act` で判断する**、と下流側の決まりにしておきます。交換後のトークンの寿命は 5 分程度にします。
+
+### 委任ポリシーは Keto で管理する
+
+「どのエージェントが、どのユーザーの代わりに、どのサービスを呼べるか」は Ory Keto の関係タプルで持ちます。
+
+```
+# chatbot には経費の閲覧と下書きを委任してよい
+Delegation:expense#read_delegate@Agent:chatbot
+Delegation:expense#draft_delegate@Agent:chatbot
+
+# 承認は委任できない（タプルを作らない）
+```
+
+STS は交換のたびに次の 3 つを確認します。
+
+1. actor が subject の代わりに、audience のサービスを呼べるか（Keto に問い合わせる）
+2. 要求されたスコープが、元のトークンのスコープの範囲内か。**交換でスコープを広げない**
+3. 委任チェーンの深さが上限以内か（例：最大 2 段）
+
+ポリシーを STS に集めておけば、「エージェントに何を任せてよいか」の判断が各サービスに散らばりません。下流サービスがやるのは、自分宛てか（`aud`）、権限があるか（`scope`）、委任経由か（`act`）の確認だけです。
+
+### Hydra 側の設定
+
+| 項目 | 内容 | 状態 |
+|---|---|---|
+| アクセストークンの形式 | JWT にして、下流は JWKS でローカル検証する。introspection の負荷を避けるため | 必須 |
+| jwt-bearer の trust relationship | STS の issuer と公開鍵を登録する。ユーザーごとに登録はできないので「任意の subject を許可（`allow_any_subject`）」にする | 必須 |
+| Token hook | jwt-bearer grant でも呼ばれ、リクエストの内容に assertion が入る想定。ここから `act` を取り出して返す | 必須 |
+| カスタムクレームの位置 | Hydra ではカスタムクレームが `ext` の下に入ることがある。トップレベルに `act` を置けるかを確認する（トップレベルに出すクレームを許可する設定があるはず） | **要確認** |
+| aud の扱い | assertion の `aud`（トークンエンドポイント）がアクセストークンにコピーされるという報告がある。下流宛ての `aud` を正しく設定できるか確認する | **要確認** |
+| STS のクライアント登録 | STS 自体も Hydra の OAuth クライアントとして登録し、`private_key_jwt` で認証する | 推奨 |
+
+「要確認」の 2 つは、この案の成否に直結します。`act` がトップレベルに出なければ、下流は RFC 8693 の形でトークンを読めません。`aud` を下流宛てにできなければ、宛先を絞るという一番の目的が果たせません。
+
+## セキュリティ上の注意
+
+- **STS の署名鍵が最も重要**：trust relationship で任意の subject を許可しているので、STS の鍵があれば**どのユーザーの assertion でも作れます**。鍵が漏れると全ユーザーになりすませます。KMS や HSM で管理し、ローテーションし、STS へのネットワーク経路も絞ります
+- **スコープを広げない**：交換後のスコープが元のトークンを超えないことを、STS で必ず確認します
+- **なりすましは原則禁止**：`actor_token` なしのリクエストは拒否します。必要になったら、用途を限って別途許可します
+- **下流の検証**：`iss`・`aud`・`exp`・`scope` に加えて、重要な操作では `act` の有無とチェーンを確認します
+- **監査ログ**：STS で、交換のたびに subject・actor・audience・scope・判定結果を記録します
+
+## PoC で確認すること
+
+- [ ] jwt-bearer grant で、Hydra から下流宛ての `aud` を持つトークンを取得できるか
+- [ ] Token hook が jwt-bearer grant でも呼ばれ、assertion を読めるか
+- [ ] `act` クレームがトップレベルに出るか、`ext` の下に入るか
+- [ ] 任意の subject を許可する trust relationship の設定と、その運用
+- [ ] 交換のレイテンシ（STS → Keto → Hydra → hook の往復）が許容範囲か
+- [ ] 下流サービス用の検証ライブラリ（`aud` / `scope` / `act` のチェック）を共通化できるか
+
+## 代替案
+
+| 案 | 概要 | メリット | デメリット |
+|---|---|---|---|
+| **A. 本案（STS + Hydra の jwt-bearer）** | 発行するのは Hydra だけ | 下流の検証が 1 種類で済む | token hook と `aud` まわりの挙動を確かめる必要がある |
+| B. STS が自分でトークンに署名する | 交換後のトークンは STS が発行する | クレームを完全に制御でき、実装もシンプル | 発行者が 2 つになり、下流は両方の JWKS を信頼する必要がある |
+| C. Keycloak に移行する | RFC 8693 に標準で対応している | 自作部分が減る | Kratos + Hydra を変えられないので、今回は対象外 |
+
+A で問題が出たら B に切り替えます。どちらの案でも、**STS の外向きのインターフェースは RFC 8693 に合わせておく**ので、エージェント側のコードは変わりません。将来 Hydra が RFC 8693 に標準で対応したときも、同じ理由で STS を外すだけで移行できます。
+
+## まとめ
+
+- AI エージェントが「ユーザーの代わりに」動くようになり、**subject（誰のための処理か）と actor（誰が動いているか）を分けて運ぶ**必要が出てきた。それを標準で扱うのが Token Exchange（RFC 8693）
+- MCP の仕様が token passthrough を禁止し、ID-JAG のようなエージェント向けの仕様も Token Exchange を前提にし始めた。2020 年の RFC が、今になって必要になってきた理由はここにある
+- Hydra は RFC 8693 に対応していないが、jwt-bearer grant と token hook があるので、**自作の STS を窓口にすれば発行者を Hydra 1 つに保ったまま**組める
+- この案の成否は、Hydra で `act` をトップレベルに出せるか、`aud` を下流宛てにできるかにかかっている。そこを PoC で確かめる
+
+エージェントに危険な操作をさせない仕組みは、[ステップアップ認証の記事](/blog/stepup-auth-mcp-human-in-the-loop/)でも別の角度から書きました。あちらは「エージェントが自力で認証の強さを上げられない」ことで止める話で、今回の `act` による判断と組み合わせられます。
+
+## 参考
+
+- [RFC 8693: OAuth 2.0 Token Exchange](https://www.rfc-editor.org/rfc/rfc8693)
+- [RFC 7523: JSON Web Token (JWT) Profile for OAuth 2.0 Client Authentication and Authorization Grants](https://www.rfc-editor.org/rfc/rfc7523)
+- [Model Context Protocol: Security Best Practices（Token Passthrough）](https://modelcontextprotocol.io/specification/draft/basic/security_best_practices)
+- [Ory Hydra: JWT profile for OAuth2 authorization grants](https://www.ory.sh/docs/hydra/guides/jwt)
