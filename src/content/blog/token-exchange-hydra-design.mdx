@@ -2,30 +2,28 @@
 title: "Token Exchange が今になって必要になった理由と、Hydra で組む設計案"
 date: 2026-12-01
 tags: ["OAuth", "Token Exchange", "Hydra", "AIエージェント", "MCP"]
-description: "AI エージェントがユーザーの代わりに社内 API を呼ぶようになり、「誰のための処理か」と「誰が動いているか」を分けて運ぶ OAuth 2.0 Token Exchange（RFC 8693）が急に必要になってきた。その背景を整理したうえで、RFC 8693 に対応していない Ory Hydra を使い続けたまま、自作の STS と jwt-bearer grant で Token Exchange を組む設計案を書く。"
+description: "AI エージェントがユーザーの代わりに API を呼ぶようになり、「誰のための処理か」と「誰が動いているか」を分けて運ぶ OAuth 2.0 Token Exchange（RFC 8693）が急に必要になってきた。Uber の事例を交えて背景を整理し、RFC 8693 に対応していない Ory Hydra のまま、自作の STS と jwt-bearer grant で組む設計案を Hydra のソースで裏を取りながら書く。"
 ---
 
 ## はじめに
 
-Ory Kratos（ユーザー管理・ログイン）と Ory Hydra（OAuth2 / OIDC サーバー）で社内向けの認証基盤を作る、という前提で設計を考えていたときの話です。
+Ory Kratos（ユーザー管理・ログイン）と Ory Hydra（OAuth2 / OIDC サーバー）は、自前で認証基盤を持ちたいときの定番の組み合わせです。ログインも、サービス間の [Client Credentials](/blog/client-credentials-service-to-service/) も、Hydra で素直に組めます。
 
-ログインと、サービス間の [Client Credentials](/blog/client-credentials-service-to-service/) までは Hydra で素直に組めます。ところが要件を洗い出すと、そのどちらにも当てはまらない呼び出しが出てきました。**AI エージェントがユーザーの代わりに社内 API を呼ぶ**ケースです。
+ところが AI エージェントが入ってくると、そのどちらにも当てはまらない呼び出しが出てきます。**エージェントがユーザーの代わりに API を呼ぶ**ケースです。これを標準的に扱う仕様が **OAuth 2.0 Token Exchange（RFC 8693）** です。RFC になったのは 2020 年で、新しい仕様ではありません。それがここ 1〜2 年で急に「要るもの」になってきました。
 
-これを標準的に扱う仕様が **OAuth 2.0 Token Exchange（RFC 8693）** です。RFC になったのは 2020 年で、新しい仕様ではありません。それがここ 1〜2 年で急に「要るもの」になってきました。この記事では、まずその背景を整理し、そのうえで **RFC 8693 に標準では対応していない Hydra を使い続けたまま、Token Exchange を組む設計案**を書きます。
+この記事では、まずその背景を Uber の事例も交えて整理し、そのうえで **RFC 8693 に対応していない Hydra を使い続けたまま、Token Exchange を組む設計案**を書きます。設計案のうち Hydra の挙動に依存する部分は、Hydra のソースコードで裏を取りました。
 
 先に結論を書くと、こうなりました。
 
 - RFC 8693 の窓口は**自作の STS（Security Token Service）** が受け持つ
 - トークンを発行するのは**引き続き Hydra だけ**にする。STS は Hydra が対応している **jwt-bearer grant（RFC 7523）** でトークンを取りに行く
-- 委任の情報（`act` クレーム）は Hydra の **token hook** で載せる
-
-なお、これは検討段階の設計案です。Hydra の挙動で確かめきれていない点があり、それは最後に「PoC で確認すること」としてまとめています。
+- 委任の情報（`act` クレーム）は Hydra の **token hook** で載せ、`allowed_top_level_claims` でトップレベルに出す
 
 ## なぜ今 Token Exchange なのか
 
 ### 「誰のための処理か」と「誰が動いているか」がずれ始めた
 
-これまでの社内システムで出てくる呼び出しは、ほぼ次の 2 種類でした。
+これまでのシステムで出てくる呼び出しは、ほぼ次の 2 種類でした。
 
 | 呼び出し | 誰のための処理か | 誰が動いているか | 使うもの |
 |---|---|---|---|
@@ -36,7 +34,7 @@ Ory Kratos（ユーザー管理・ログイン）と Ory Hydra（OAuth2 / OIDC �
 
 AI エージェントが入ると、この 2 つが分かれます。ユーザーが「先月の出張経費を下書きしておいて」と頼み、エージェントが経費精算 API を呼ぶとき、**処理はユーザーのためのものですが、実際に API を叩いているのはエージェント**です。RFC 8693 の言葉では、前者を **subject**、後者を **actor** と呼びます。
 
-マイクロサービスでも同じずれは昔からありました。注文サービスがユーザーの注文を処理するために在庫サービスを呼ぶ、というケースです。ただ、これまでは「内部ネットワークだから」と、ユーザーの ID をヘッダーで渡すくらいで済ませることが多かったと思います。エージェントは社外のモデルやツールとつながり、プロンプトインジェクションで想定外の動きもします。**内部だから信頼する、が通じない actor** が出てきたことで、このずれを曖昧なままにしておけなくなりました。
+マイクロサービスでも同じずれは昔からありました。注文サービスがユーザーの注文を処理するために在庫サービスを呼ぶ、というケースです。ただ、これまでは「内部ネットワークだから」と、ユーザーの ID をヘッダーで渡すくらいで済ませることが多かったと思います。エージェントは外部のモデルやツールとつながり、プロンプトインジェクションで想定外の動きもします。**内部だから信頼する、が通じない actor** が出てきたことで、このずれを曖昧なままにしておけなくなりました。
 
 ### 素朴な実装は「ユーザーのトークンを回す」になる
 
@@ -57,17 +55,36 @@ AI エージェントが入ると、この 2 つが分かれます。ユーザ�
 
 「受け取ったトークンを別の宛先用のトークンに取り替える」は、まさに Token Exchange がやることです。さらに IETF では、企業の IdP がエージェントと SaaS の接続を管理する **Identity Assertion JWT Authorization Grant（ID-JAG、Cross App Access とも）** のドラフトが進んでいて、これも内部で Token Exchange を使います。エージェントまわりの仕様が、Token Exchange を部品として前提にし始めた、というのが今の状況です。
 
+### 実例：Uber はホップごとにトークンを交換している
+
+大規模に運用している例として、Uber が 2026 年 5 月に公開した [Solving the Identity Crisis for AI Agents](https://www.uber.com/us/en/blog/solving-the-agent-identity-crisis/) があります。社内の数千のエージェントが互いに仕事を頼み合う環境で、次の 2 つを問題として挙げています。
+
+- **Agency Gap**：既存の ID の仕組みは「人間」と「ワークロード」しか想定しておらず、「誰かの代わりに動く主体」としてのエージェントを表せない
+- **Provenance Loss**：エージェントからエージェントへ仕事が渡るたびに、最初に頼んだユーザーや途中のエージェントの情報が落ちる
+
+解決策の骨格はこうです。
+
+- **STS がホップごとに短命の JWT を発行する**。トークンは 1 ホップ専用で、`aud` は呼び出し先 1 つ、寿命は分単位。盗まれても別のサービスには使えない
+- トークンには **actor chain**（`act_chain`）として「user1 → oncall-agent → investigation-agent」のような経路が時刻付きで入る
+- エージェント自身の身元は SPIFFE / SPIRE のワークロード ID で証明し、STS は Agent Registry に登録されたエージェントにだけ発行する
+- 交換の処理はエージェント用の SDK（A2A クライアント）に組み込み、開発者が意識しなくても安全な経路になるようにした
+- STS の交換 API は P99 で 40ms 未満
+
+記事では、この仕組みは **RFC 8693 を概念的なベースにしつつ、社内の監査と性能の要件に合わせてカスタマイズした**と書かれています。ネストした `act` ではなくフラットな `act_chain` を使っているのも、その一例です。
+
+規模が違っても、問題の形は同じです。「ホップごとに宛先を絞った短命のトークンに取り替え、経路を載せて運ぶ」。この記事の設計案も、この形を Hydra の上でどう作るかの話になります。
+
 ### Client Credentials では代わりにならない
 
-「エージェントもサービスの一種なので、Client Credentials でよいのでは」とも考えました。ただ、Client Credentials で発行されるのは**サービス自身のトークン**で、ユーザーの文脈が失われます。下流は「どのユーザーのデータを触ってよいか」を判断できず、結局エージェントに全ユーザー分の権限を持たせることになります。夜間バッチのようにユーザーの文脈がない処理には Client Credentials で十分ですが、「ユーザーの代わりに」動く処理には使えません。
+「エージェントもサービスの一種なので、Client Credentials でよいのでは」とも考えられます。ただ、Client Credentials で発行されるのは**サービス自身のトークン**で、ユーザーの文脈が失われます。下流は「どのユーザーのデータを触ってよいか」を判断できず、結局エージェントに全ユーザー分の権限を持たせることになります。夜間バッチのようにユーザーの文脈がない処理には Client Credentials で十分ですが、「ユーザーの代わりに」動く処理には使えません。
 
 ## Token Exchange で何が変わるか
 
-Token Exchange では、エージェントは下流を呼ぶ前に **STS（Security Token Service）** に「このユーザーのトークンと、自分のトークンを渡すので、経費精算 API 宛てのトークンをください」と頼みます。
+Token Exchange では、エージェントは下流を呼ぶ前に STS に「このユーザーのトークンと、自分のトークンを渡すので、経費精算 API 宛てのトークンをください」と頼みます。
 
 ```http
 POST /token HTTP/1.1
-Host: sts.internal
+Host: sts.example.internal
 Content-Type: application/x-www-form-urlencoded
 
 grant_type=urn:ietf:params:oauth:grant-type:token-exchange
@@ -75,7 +92,7 @@ grant_type=urn:ietf:params:oauth:grant-type:token-exchange
 &subject_token_type=urn:ietf:params:oauth:token-type:access_token
 &actor_token=eyJ...（エージェント自身のトークン）
 &actor_token_type=urn:ietf:params:oauth:token-type:access_token
-&audience=https://expense.internal
+&audience=https://expense.example.internal
 &scope=expense.read expense.draft
 ```
 
@@ -89,7 +106,7 @@ grant_type=urn:ietf:params:oauth:grant-type:token-exchange
 ```json
 {
   "sub": "user:1234",
-  "aud": ["https://expense.internal"],
+  "aud": ["https://expense.example.internal"],
   "scope": "expense.read expense.draft",
   "act": { "sub": "agent:chatbot" }
 }
@@ -104,13 +121,15 @@ grant_type=urn:ietf:params:oauth:grant-type:token-exchange
 }
 ```
 
-外側が直近の actor です。メインのエージェントがサブエージェントに仕事を任せた、という経路がそのまま読めます。
+外側が直近の actor です。メインのエージェントがサブエージェントに仕事を任せた、という経路がそのまま読めます。Uber の `act_chain` と表現は違いますが、運んでいる情報は同じです。
 
-`actor_token` を付けずに交換すると、RFC 8693 では**なりすまし（impersonation）**になります。actor が記録されず、交換後のトークンはユーザー本人のものと区別できません。今回の設計では、委任（`actor_token` あり）だけを許可します。
+`actor_token` を付けずに交換すると、RFC 8693 では**なりすまし（impersonation）**になります。actor が記録されず、交換後のトークンはユーザー本人のものと区別できません。この設計案では、委任（`actor_token` あり）だけを許可します。
 
 ## Hydra で組む場合の問題
 
-ここからが設計の話です。前提として、IdP は Kratos + Hydra から動かせません。そして **Hydra は RFC 8693 に標準では対応していません**。Keycloak は Token Exchange に標準で対応していますが、IdP を移行する選択肢は今回はありません。
+ここからが設計の話です。Keycloak は Token Exchange に標準で対応していますが、Kratos + Hydra の構成を使い続けたい場合はどうするか、が今回のテーマです。
+
+**Hydra は RFC 8693 に対応していません**。ソースを見ても、`urn:ietf:params:oauth:grant-type:token-exchange` を処理する grant の実装はありません。
 
 一方で Hydra は **jwt-bearer grant（RFC 7523）** には対応しています。これは「信頼している発行者が署名した JWT（assertion）を渡すと、その JWT の `sub` のアクセストークンが返ってくる」という grant です。Hydra には、どの発行者のどの鍵を信頼するかを **trust relationship** として登録しておきます。
 
@@ -142,7 +161,7 @@ flowchart LR
 | Kratos | ユーザーの認証と ID 管理 |
 | Hydra | OAuth2 / OIDC サーバー。**トークンを発行するのは Hydra だけ** |
 | STS（自作） | RFC 8693 のエンドポイント。入力トークンを検証し、ポリシーを確認して、Hydra の jwt-bearer grant で交換後のトークンを取りに行く |
-| Token hook | Hydra から呼ばれ、assertion の内容をもとに `act` などのクレームを追加する。STS の中に同居させてもよい |
+| Token hook | Hydra から呼ばれ、assertion の内容をもとに `act` などのクレームを返す。STS の中に同居させてもよい |
 | Ory Keto | 委任ポリシー（どの actor が、どの subject の代わりに、どの audience を呼べるか）を持つ |
 | 下流サービス | Hydra の JWKS でトークンを検証し、`aud`・`scope`・`act` で認可を判断する |
 
@@ -164,10 +183,10 @@ sequenceDiagram
     S->>KT: actor は subject の代わりに audience を呼べるか
     KT-->>S: allowed
     S->>S: assertion を作成して署名
-    S->>H: POST /oauth2/token<br/>grant_type=jwt-bearer, assertion
+    S->>H: POST /oauth2/token<br/>grant_type=jwt-bearer, assertion, audience
     H->>H: trust relationship で assertion を検証
-    H->>HK: token hook（assertion を含む）
-    HK-->>H: act クレームを返す
+    H->>HK: token hook（payload に assertion）
+    HK-->>H: session.access_token に act を返す
     H-->>S: アクセストークン（aud=下流）
     S-->>A: RFC 8693 形式のレスポンス
     A->>D: Authorization: Bearer ...
@@ -178,26 +197,27 @@ STS が Hydra に渡す assertion は次のような形です。
 
 ```json
 {
-  "iss": "https://sts.internal",
+  "iss": "https://sts.example.internal",
   "sub": "user:1234",
-  "aud": "https://hydra.internal/oauth2/token",
+  "aud": "https://hydra.example.internal/oauth2/token",
   "iat": 1764590000,
   "exp": 1764590060,
   "jti": "b1f0...",
-  "target_aud": "https://expense.internal",
   "act": { "sub": "agent:chatbot" }
 }
 ```
 
-assertion の寿命は 60 秒程度に短くし、`jti` で再利用を防ぎます。Hydra が assertion の `act` をそのままアクセストークンに写してくれるわけではないので、token hook で assertion から `act` を取り出し、アクセストークンのクレームとして返します。
+assertion の寿命は 60 秒程度に短くし、`jti` を付けます。Hydra は `jti` を使用済みとして記録するので、同じ assertion の再利用を防げます。
+
+Hydra は assertion の `act` をそのままアクセストークンに写してはくれません。そこで token hook で assertion から `act` を取り出し、アクセストークンのクレームとして返します。
 
 下流に届くトークンはこうなります。
 
 ```json
 {
-  "iss": "https://hydra.internal/",
+  "iss": "https://hydra.example.internal/",
   "sub": "user:1234",
-  "aud": ["https://expense.internal"],
+  "aud": ["https://expense.example.internal"],
   "client_id": "sts",
   "scope": "expense.read expense.draft",
   "exp": 1764590300,
@@ -227,52 +247,114 @@ STS は交換のたびに次の 3 つを確認します。
 
 ポリシーを STS に集めておけば、「エージェントに何を任せてよいか」の判断が各サービスに散らばりません。下流サービスがやるのは、自分宛てか（`aud`）、権限があるか（`scope`）、委任経由か（`act`）の確認だけです。
 
-### Hydra 側の設定
+## Hydra の挙動をソースで確かめる
 
-| 項目 | 内容 | 状態 |
-|---|---|---|
-| アクセストークンの形式 | JWT にして、下流は JWKS でローカル検証する。introspection の負荷を避けるため | 必須 |
-| jwt-bearer の trust relationship | STS の issuer と公開鍵を登録する。ユーザーごとに登録はできないので「任意の subject を許可（`allow_any_subject`）」にする | 必須 |
-| Token hook | jwt-bearer grant でも呼ばれ、リクエストの内容に assertion が入る想定。ここから `act` を取り出して返す | 必須 |
-| カスタムクレームの位置 | Hydra ではカスタムクレームが `ext` の下に入ることがある。トップレベルに `act` を置けるかを確認する（トップレベルに出すクレームを許可する設定があるはず） | **要確認** |
-| aud の扱い | assertion の `aud`（トークンエンドポイント）がアクセストークンにコピーされるという報告がある。下流宛ての `aud` を正しく設定できるか確認する | **要確認** |
-| STS のクライアント登録 | STS 自体も Hydra の OAuth クライアントとして登録し、`private_key_jwt` で認証する | 推奨 |
+この案が成り立つかは、Hydra が次の 3 つをできるかにかかっています。
 
-「要確認」の 2 つは、この案の成否に直結します。`act` がトップレベルに出なければ、下流は RFC 8693 の形でトークンを読めません。`aud` を下流宛てにできなければ、宛先を絞るという一番の目的が果たせません。
+1. token hook が jwt-bearer grant でも呼ばれ、hook から assertion が読めるか
+2. hook が返した `act` を、`ext` の下ではなくトップレベルに出せるか
+3. 交換後のトークンの `aud` を、下流のサービスにできるか
+
+ドキュメントだけでは確信が持てなかったので、Hydra のソースを読みました。確認したのは最新リリースの **v26.2.0（2026-03-20）** と、2026 年 12 月時点の master です。どちらも、以下は特記がない限り同じ挙動でした。
+
+### 1. token hook は jwt-bearer でも呼ばれ、assertion が渡る
+
+token hook（設定キー `oauth2.token_hook`）は、`oauth2/token_hook.go` のコメントどおり**すべての grant で呼ばれます**。hook に送られるリクエストには、トークンリクエストのフォームのうち **`assertion` だけ**が `request.payload` に入ります。
+
+```go
+Payload: requester.Sanitize([]string{"assertion"}).GetRequestForm(),
+```
+
+フォームの値なので、hook 側では `request.payload.assertion[0]` で assertion の JWT 文字列が取れます。hook はこれをデコードして `act` を取り出し、次の形で返します。
+
+```json
+{
+  "session": {
+    "access_token": {
+      "act": { "sub": "agent:chatbot" }
+    }
+  }
+}
+```
+
+hook が返した `session.access_token` は、アクセストークンの追加クレームとして使われます。hook が `403` を返すとトークンの発行は拒否されます。assertion の署名は Hydra が検証済みなので、hook は中身を読むだけで構いません。
+
+### 2. `allowed_top_level_claims` で `act` をトップレベルに出せる
+
+追加クレームは、そのままだと JWT の `ext` の下に入ります。設定 **`oauth2.allowed_top_level_claims`** に名前を並べると、そのクレームがトップレベルに出ます。
+
+```yaml
+oauth2:
+  allowed_top_level_claims:
+    - act
+  mirror_top_level_claims: false
+```
+
+- 予約されているクレーム（`iss`・`sub`・`aud`・`exp`・`nbf`・`iat`・`jti`・`client_id`・`scp`・`ext`）は上書きできませんが、**`act` は予約されていないので出せます**
+- `mirror_top_level_claims` は既定で `true` で、トップレベルに出したクレームの写しが `ext` の下にも残ります。二重に載せる必要がなければ `false` にします
+
+### 3. `aud` は `audience` パラメータで下流にできる。ただし assertion の `aud` が混ざる
+
+jwt-bearer のリクエストで `audience` パラメータを付けると、その値が**STS クライアントに登録された audience の範囲内なら**、アクセストークンの `aud` に入ります（`oauth2/handler.go` で、client_credentials・jwt-bearer・password の 3 つに共通の処理）。STS クライアントには、交換先になりうる下流サービスを audience として登録しておきます。
+
+注意が要るのは、**assertion の `aud`（Hydra のトークンエンドポイントの URL）もアクセストークンの `aud` に写る**点です。v26.2.0 の jwt-bearer のハンドラは、assertion の `aud` を無条件でアクセストークンに付けます。つまり下流に届くトークンの `aud` は、次の 2 つになります。
+
+```json
+"aud": [
+  "https://expense.example.internal",
+  "https://hydra.example.internal/oauth2/token"
+]
+```
+
+下流は「自分の URL が `aud` に含まれるか」を見るので動作には影響しませんが、宛先を 1 つに絞るという目的からすると余計な値です。master では 2026-07 にこの挙動が見直され、**既定で assertion の `aud` を写さない**ようになりました（設定 `oauth2.grant.jwt.omit_assertion_audience`、既定 `true`）。ただし、この変更は v26.2.0 にはまだ入っていません。次のリリースまでは「`aud` に余計な値が 1 つ混ざる」前提で、下流の検証を組みます。
+
+### Hydra 側の設定のまとめ
+
+| 項目 | 設定 |
+|---|---|
+| アクセストークンの形式 | JWT にして、下流は JWKS でローカル検証する（introspection の負荷を避ける） |
+| jwt-bearer の trust relationship | STS の issuer と公開鍵を登録する。ユーザーごとには登録できないので `allow_any_subject` を有効にする。許可するスコープもここで絞る |
+| STS のクライアント登録 | `grant_types` に jwt-bearer を入れ、`audience` に下流サービスを並べる。認証は `private_key_jwt` にする |
+| Token hook | `oauth2.token_hook` に hook の URL を設定する。hook への呼び出しには API キーの認証を付けられる |
+| トップレベルのクレーム | `oauth2.allowed_top_level_claims: [act]`、必要なら `mirror_top_level_claims: false` |
 
 ## セキュリティ上の注意
 
 - **STS の署名鍵が最も重要**：trust relationship で任意の subject を許可しているので、STS の鍵があれば**どのユーザーの assertion でも作れます**。鍵が漏れると全ユーザーになりすませます。KMS や HSM で管理し、ローテーションし、STS へのネットワーク経路も絞ります
-- **スコープを広げない**：交換後のスコープが元のトークンを超えないことを、STS で必ず確認します
+- **スコープを広げない**：交換後のスコープが元のトークンを超えないことを、STS で必ず確認します。trust relationship で許可するスコープも最小限にします
 - **なりすましは原則禁止**：`actor_token` なしのリクエストは拒否します。必要になったら、用途を限って別途許可します
+- **hook の入口を守る**：hook は `act` を書き込める場所なので、Hydra 以外から呼ばれないようにします
 - **下流の検証**：`iss`・`aud`・`exp`・`scope` に加えて、重要な操作では `act` の有無とチェーンを確認します
 - **監査ログ**：STS で、交換のたびに subject・actor・audience・scope・判定結果を記録します
 
-## PoC で確認すること
+## 動かして確認すること
 
-- [ ] jwt-bearer grant で、Hydra から下流宛ての `aud` を持つトークンを取得できるか
-- [ ] Token hook が jwt-bearer grant でも呼ばれ、assertion を読めるか
-- [ ] `act` クレームがトップレベルに出るか、`ext` の下に入るか
-- [ ] 任意の subject を許可する trust relationship の設定と、その運用
-- [ ] 交換のレイテンシ（STS → Keto → Hydra → hook の往復）が許容範囲か
+ソースで挙動は確認しましたが、実際に組んで確かめることはまだ残っています。
+
+- [ ] jwt-bearer + `audience` で、下流宛ての `aud` を持つトークンが出るか（v26.2.0 ではトークンエンドポイントの URL も混ざるはず）
+- [ ] token hook で `request.payload.assertion` が読め、`act` がトップレベルに出るか
+- [ ] `allow_any_subject` の trust relationship の運用（鍵のローテーション手順を含む）
+- [ ] 交換のレイテンシ（STS → Keto → Hydra → hook の往復）が許容範囲か。Uber は P99 40ms 未満を出している
 - [ ] 下流サービス用の検証ライブラリ（`aud` / `scope` / `act` のチェック）を共通化できるか
 
 ## 代替案
 
 | 案 | 概要 | メリット | デメリット |
 |---|---|---|---|
-| **A. 本案（STS + Hydra の jwt-bearer）** | 発行するのは Hydra だけ | 下流の検証が 1 種類で済む | token hook と `aud` まわりの挙動を確かめる必要がある |
+| **A. 本案（STS + Hydra の jwt-bearer）** | 発行するのは Hydra だけ | 下流の検証が 1 種類で済む | Hydra の hook と `aud` の挙動に依存する。交換ごとに Hydra を往復する |
 | B. STS が自分でトークンに署名する | 交換後のトークンは STS が発行する | クレームを完全に制御でき、実装もシンプル | 発行者が 2 つになり、下流は両方の JWKS を信頼する必要がある |
-| C. Keycloak に移行する | RFC 8693 に標準で対応している | 自作部分が減る | Kratos + Hydra を変えられないので、今回は対象外 |
+| C. Keycloak に移行する | RFC 8693 に標準で対応している | 自作部分が減る | Kratos + Hydra を使い続ける前提とは合わない |
 
-A で問題が出たら B に切り替えます。どちらの案でも、**STS の外向きのインターフェースは RFC 8693 に合わせておく**ので、エージェント側のコードは変わりません。将来 Hydra が RFC 8693 に標準で対応したときも、同じ理由で STS を外すだけで移行できます。
+Uber の構成は、STS 自身が JWT を発行するので B に近い形です。数千のエージェントがホップごとに交換する規模では、交換のたびに別の認可サーバーを往復する A より、STS で完結する B のほうが性能も扱いやすさも有利なのだと思います。
+
+まずは A で始め、`aud` やレイテンシで問題が出たら B に切り替えます。どちらの案でも、**STS の外向きのインターフェースは RFC 8693 に合わせておく**ので、エージェント側のコードは変わりません。将来 Hydra が RFC 8693 に標準で対応したときも、同じ理由で STS を外すだけで移行できます。
 
 ## まとめ
 
 - AI エージェントが「ユーザーの代わりに」動くようになり、**subject（誰のための処理か）と actor（誰が動いているか）を分けて運ぶ**必要が出てきた。それを標準で扱うのが Token Exchange（RFC 8693）
-- MCP の仕様が token passthrough を禁止し、ID-JAG のようなエージェント向けの仕様も Token Exchange を前提にし始めた。2020 年の RFC が、今になって必要になってきた理由はここにある
+- MCP の仕様が token passthrough を禁止し、ID-JAG のようなエージェント向けの仕様も Token Exchange を前提にし始めた。Uber も RFC 8693 をベースに、ホップごとの短命トークンと actor chain で同じ問題を解いている
 - Hydra は RFC 8693 に対応していないが、jwt-bearer grant と token hook があるので、**自作の STS を窓口にすれば発行者を Hydra 1 つに保ったまま**組める
-- この案の成否は、Hydra で `act` をトップレベルに出せるか、`aud` を下流宛てにできるかにかかっている。そこを PoC で確かめる
+- ソースで確かめると、hook は jwt-bearer でも呼ばれて assertion が読め、`act` は `allowed_top_level_claims` でトップレベルに出せる。`aud` は `audience` パラメータで下流にできるが、v26.2.0 では assertion の `aud` も混ざる
 
 エージェントに危険な操作をさせない仕組みは、[ステップアップ認証の記事](/blog/stepup-auth-mcp-human-in-the-loop/)でも別の角度から書きました。あちらは「エージェントが自力で認証の強さを上げられない」ことで止める話で、今回の `act` による判断と組み合わせられます。
 
@@ -281,4 +363,7 @@ A で問題が出たら B に切り替えます。どちらの案でも、**STS 
 - [RFC 8693: OAuth 2.0 Token Exchange](https://www.rfc-editor.org/rfc/rfc8693)
 - [RFC 7523: JSON Web Token (JWT) Profile for OAuth 2.0 Client Authentication and Authorization Grants](https://www.rfc-editor.org/rfc/rfc7523)
 - [Model Context Protocol: Security Best Practices（Token Passthrough）](https://modelcontextprotocol.io/specification/draft/basic/security_best_practices)
+- [Uber Engineering: Solving the Identity Crisis for AI Agents](https://www.uber.com/us/en/blog/solving-the-agent-identity-crisis/)
 - [Ory Hydra: JWT profile for OAuth2 authorization grants](https://www.ory.sh/docs/hydra/guides/jwt)
+- [Ory Hydra のソース（token hook）](https://github.com/ory/hydra/blob/v26.2.0/oauth2/token_hook.go)
+- [Ory Hydra のソース（アクセストークンのクレーム）](https://github.com/ory/hydra/blob/v26.2.0/oauth2/session.go)
