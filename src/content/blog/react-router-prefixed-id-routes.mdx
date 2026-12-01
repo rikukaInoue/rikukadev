@@ -1,0 +1,167 @@
+---
+title: "React Routerで接頭辞つきIDのURLを振り分ける"
+date: 2026-12-02
+tags: ["React Router", "ルーティング", "実践"]
+description: "/a_12024 や /a_12121/s_12475 のように、接頭辞で種類を区別する ID を React Router のルートで振り分けるレシピ。8.4.0 で data mode に入った unstable_validateParams を使うと、正規表現に合わない URL は次のルートへ落ちる。1 セグメント・2 セグメント・親子ルートの 3 形を公開版 8.5.3 で実測し、params がセグメント全体になる点やキャプチャが使えない点などの注意をまとめた。framework mode は未対応で、その事情は別記事に。"
+---
+
+## TL;DR
+
+1. `/a_12024`、`/u_7`、`/a_12121/s_12475` のような**接頭辞つき ID の URL** は、React Router 8.4.0 以降の
+   data mode なら公開版でそのまま振り分けられる。パスは `:slug` で受け、`unstable_validateParams` に
+   `^a_\d+$` のような正規表現を書く
+2. 正規表現に合わない値は「一致しなかった」扱いになり、**同じ位置の次のルート**へ落ちる。
+   v5 の `/(a|u)_:id` に相当する書き方が、正規表現をパスの外に出した形で戻ってきた
+3. `params` に入るのはセグメント全体(`a_12024`)で、キャプチャグループは使えない。数値は loader で取り出す
+4. framework mode(`routes.ts`)は未対応。[フォークで通した記録](/blog/react-router-framework-validate-params/)は別記事
+
+## 何が問題だったか
+
+v5 では `path="/(wines|whiskeys)/:id"` と書けました。v6 でパスの正規表現が消え、「`/a_12024` と `/u_7` を
+別のルートに振り分けたい」という要望は、長く「`:slug` で受けて loader で判定して 404 を返す」が答えでした。
+これだと同じ位置に別のルートを並べることができず、1 つの loader が全部の種類を引き受けることになります。
+
+8.4.0 で入った `unstable_validateParams` は、この要望への公式の答えです。パス構文は変えず、
+ルートに「このパラメータはこの正規表現に合うこと」を別フィールドで書きます。
+合わなければそのルートは不一致として扱われ、マッチングが次のルートへ続きます。
+経緯は Discussion [#9844](https://github.com/remix-run/react-router/discussions/9844) にあります。
+
+## 使えるようにする
+
+必要なのは 2 つです。新しいマッチャーを読み込んでおくことと、future flag を立てることです。
+
+```ts
+import { createBrowserRouter } from "react-router";
+import { unstable_preloadRoutePattern } from "react-router/route-pattern";
+
+unstable_preloadRoutePattern(); // router を作る前に 1 回
+
+const router = createBrowserRouter(routes, {
+  future: { unstable_routePatternMatching: true },
+});
+```
+
+preload を忘れると router の生成時に「You must call unstable_preloadRoutePattern()」という例外が出ます。
+サーバーで `createStaticHandler` を使う場合も、サーバー側で別に preload が要ります。
+
+以下の実測は、npm の react-router 8.5.3 を入れて `createMemoryRouter` で回したものです。
+
+## 形 1: 1 セグメントの接頭辞つき ID
+
+```ts
+const routes = [
+  {
+    path: ":slug",
+    unstable_validateParams: { slug: /^a_\d+$/ },
+    loader: ({ params }) => ({ id: Number(params.slug.slice(2)) }),
+  },
+  { path: ":slug", unstable_validateParams: { slug: /^u_\d+$/ } },
+  { path: ":slug", unstable_validateParams: { slug: /^a_[a-z]+$/ } },
+  { path: "*" },
+];
+```
+
+同じ位置に `:slug` のルートを 3 つ並べ、正規表現で振り分けています。
+
+| URL | 一致したルート | params |
+|---|---|---|
+| `/a_12024` | 1 つ目 | `{ slug: "a_12024" }`、loader で `id: 12024` |
+| `/a_12024/` | 1 つ目 | 末尾スラッシュは任意なので同じ |
+| `/u_7` | 2 つ目 | `{ slug: "u_7" }` |
+| `/a_hoge` | 3 つ目 | 接頭辞が同じでも中身で分かれる |
+| `/a_12a`、`/a_`、`/A_12024` | `*` | どの正規表現にも合わない |
+
+`/A_12024` を通したければ `i` フラグを付けます。マッチャー自体は大文字小文字を区別しませんが、
+検証の正規表現はそのまま評価されます。
+
+## 形 2: 2 セグメント
+
+`/a_12121/s_12475` のように、各セグメントが接頭辞つき ID の場合です。
+
+```ts
+const routes = [
+  {
+    path: ":a/:s",
+    unstable_validateParams: { a: /^a_\d+$/, s: /^s_\d+$/ },
+    loader: ({ params }) => ({
+      aId: Number(params.a.slice(2)),
+      sId: Number(params.s.slice(2)),
+    }),
+  },
+  { path: ":a/:t", unstable_validateParams: { a: /^a_\d+$/, t: /^t_\d+$/ } },
+  { path: ":a", unstable_validateParams: { a: /^a_\d+$/ } },
+  { path: "*" },
+];
+```
+
+| URL | 一致したルート | params |
+|---|---|---|
+| `/a_12121/s_12475` | `:a/:s` | `{ a: "a_12121", s: "s_12475" }`、loader で `aId: 12121, sId: 12475` |
+| `/a_12121/s_12475/` | `:a/:s` | 同じ |
+| `/a_12121/t_9` | `:a/:t` | 2 段目で振り分け |
+| `/a_12121/x_1` | `*` | 2 段目が合わない |
+| `/a_12121` | `:a` | 1 段だけ |
+| `/b_1/s_2` | `*` | 1 段目が合わない |
+
+## 形 3: 親子ルートに分ける
+
+親のレイアウト(`<Outlet>`)を共有したいときは、親で 1 段目を、子で 2 段目を検証します。
+
+```ts
+const routes = [
+  {
+    path: ":a",
+    unstable_validateParams: { a: /^a_\d+$/ },
+    children: [
+      { index: true },
+      { path: ":s", unstable_validateParams: { s: /^s_\d+$/ } },
+      { path: ":t", unstable_validateParams: { t: /^t_\d+$/ } },
+    ],
+  },
+  { path: "*" },
+];
+```
+
+| URL | 一致したルート |
+|---|---|
+| `/a_12121/s_12475` | `:a` > `:s` |
+| `/a_12121/t_9` | `:a` > `:t` |
+| `/a_12121` | `:a` > index |
+| `/a_12121/x_1` | `*` |
+| `/b_1/s_2` | `*` |
+
+`/a_12121/x_1` に注目してください。親の `:a` は検証を通っていますが、子が全部不一致なので、
+**枝ごと「一致しなかった」扱い**になって `*` に落ちます。親だけ一致して子が 404、という中途半端な状態には
+なりません。
+
+## 注意点
+
+- **params はセグメント全体。** `a_12024` がそのまま入ります。正規表現のキャプチャグループで `12024` だけを
+  取り出すことはできないので、loader や component で `params.slug.slice(2)` のように外します
+- **部分セグメント(`a_:id`)は書けない。** パスの変換がセグメント先頭の `:` しかパラメータとして扱わず、
+  `a_:id` は文字どおりの文字列になります。React Router 側の設計で、理由は
+  [別記事](/blog/react-router-framework-validate-params/)に書きました
+- **unstable。** API 名は変わる可能性があります。`unstable_` が外れるまでは、ルート定義を 1 箇所に
+  集めておくと追従が楽です
+- **新マッチャーの制約。** `caseSensitive: true` のルートは使えません。`matchPath` / `useMatch` /
+  `matchRoutes` は旧マッチャーのままなので、router と違う結果を返すことがあります。ルートの優先順位も
+  「位置ごとの具体性」に変わり、`/products/*` と `/:a/:b/:c/:d` の順が入れ替わることがあります。
+  詳しくは[公式の future flags のページ](https://reactrouter.com/upgrading/future#futureunstable_routepatternmatching)
+
+## framework mode では
+
+`routes.ts` の `route()` にはこのオプションがなく、`react-router.config.ts` にフラグもありません。
+公開版での答えは従来どおり、`:slug` で受けて loader で検証し `throw data(null, { status: 404 })` です。
+同じ位置の別ルートへ落とすことはできません。
+
+技術的な壁は無く、設定から manifest を通して runtime に届く経路が無いだけなので、フォークで通してみた記録を
+[React Router framework modeで正規表現ルーティングを試す](/blog/react-router-framework-validate-params/)
+に書きました。framework mode が必要で上流を待てない場合は、そちらを参照してください。
+
+## まとめ
+
+- data mode なら、`unstable_preloadRoutePattern()` と `future.unstable_routePatternMatching` を入れれば、
+  接頭辞つき ID の振り分けは公開版 8.5.3 で動く
+- 書き方は `:slug` + `unstable_validateParams`。同じ位置に複数のルートを並べ、正規表現で振り分ける。
+  2 セグメントは 1 ルートで両方検証しても、親子に分けても動く
+- params はセグメント全体、キャプチャは不可、部分セグメントは不可、framework mode は未対応
