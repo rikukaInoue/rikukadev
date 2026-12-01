@@ -273,6 +273,68 @@ RFC 8693 では、actor が subject と見分けのつかない形で振る舞�
 
 つまり Hydra は「Token Exchange の受付」はできませんが、「署名済みの assertion と引き換えに、任意のユーザーのトークンを発行する」ことはできます。この 2 つの間を自作の STS で埋める、というのが今回の設計です。
 
+### trust relationship：Hydra が assertion を信じる根拠
+
+jwt-bearer grant では、Hydra は「誰が署名した assertion なら信じてよいか」を、事前に登録された **trust relationship** で判断します。登録は Hydra の admin API（`POST /admin/trust/grants/jwt-bearer/issuers`）で行い、中身は次のとおりです。
+
+```json
+{
+  "issuer": "https://sts.example.internal",
+  "allow_any_subject": true,
+  "scope": ["expense.read", "expense.draft", "docs.read"],
+  "jwk": { "kty": "EC", "crv": "P-256", "kid": "sts-2026-12", "x": "...", "y": "..." },
+  "expires_at": "2027-03-01T00:00:00Z"
+}
+```
+
+| フィールド | 意味 |
+|---|---|
+| `issuer` | assertion の `iss` と一致させる発行者。ここでは STS |
+| `subject` / `allow_any_subject` | どの `sub` の assertion を受け付けるか。特定の 1 人を書くか、任意の `sub` を許すか |
+| `scope` | この発行者の assertion で要求してよいスコープの上限 |
+| `jwk` | assertion の署名を検証する公開鍵。`kid` で引かれる |
+| `expires_at` | この信頼の期限。**必須**で、過ぎると assertion は受け付けられない |
+
+Hydra は assertion を受け取ると、`iss`・`sub`・ヘッダーの `kid` で登録済みの公開鍵を探し、署名を検証します。続いて、要求されたスコープが `scope` の範囲内かを確かめ、`jti` を使用済みとして記録します。
+
+```mermaid
+sequenceDiagram
+    participant O as 運用（または STS）
+    participant H as Hydra
+    participant S as STS
+
+    O->>H: POST /admin/trust/grants/jwt-bearer/issuers<br/>issuer, allow_any_subject, scope, jwk, expires_at
+    H-->>O: 登録完了（id）
+    Note over S,H: 以降、交換のたびに
+    S->>H: POST /oauth2/token（jwt-bearer, assertion）
+    H->>H: iss + sub + kid で公開鍵を探して署名を検証
+    H->>H: 要求スコープ ⊆ 登録した scope か
+    H->>H: jti を使用済みとして記録（再利用を拒否）
+    H-->>S: アクセストークン
+```
+
+この設計では、ユーザーごとに登録するわけにはいかないので、`allow_any_subject: true` にします。つまり **STS の署名鍵を持つ者は、`scope` の範囲内で任意のユーザーのトークンを Hydra から引き出せます**。`scope` には交換で出してよいスコープだけを並べ、上限を絞っておきます。
+
+trust relationship は**作成・取得・削除はできますが、更新はできません**（v26.2.0 の admin API）。鍵のローテーションは、次の順で行います。
+
+```mermaid
+sequenceDiagram
+    participant O as 運用
+    participant K as KMS
+    participant H as Hydra
+    participant S as STS
+
+    O->>K: 新しい鍵を作る（kid=sts-2027-03）
+    O->>H: 新しい公開鍵で trust relationship を追加
+    Note over H: 新旧 2 つが並ぶ（kid で引き分けられる）
+    O->>S: 署名を新しい鍵に切り替え
+    Note over S,H: 旧鍵の assertion が切れるまで待つ（寿命 60 秒）
+    O->>H: 旧い trust relationship を削除
+    O->>K: 旧い鍵を無効化
+```
+
+`expires_at` が必須なので、ローテーションを忘れると信頼が期限切れになり、交換がすべて止まります。期限の前に必ず回るよう、ローテーションは自動化しておきます。
+
 ## 設計案：STS + Hydra の jwt-bearer grant
 
 ### 全体構成
@@ -451,7 +513,7 @@ jwt-bearer のリクエストで `audience` パラメータを付けると、そ
 | 項目 | 設定 |
 |---|---|
 | アクセストークンの形式 | JWT にして、下流は JWKS でローカル検証する（introspection の負荷を避ける） |
-| jwt-bearer の trust relationship | STS の issuer と公開鍵を登録する。ユーザーごとには登録できないので `allow_any_subject` を有効にする。許可するスコープもここで絞る |
+| jwt-bearer の trust relationship | STS の issuer と公開鍵を登録する。`allow_any_subject` を有効にし、`scope` で上限を絞り、`expires_at` を付ける（詳しくは前述） |
 | STS のクライアント登録 | `grant_types` に jwt-bearer を入れ、`audience` に下流サービスを並べる。認証は `private_key_jwt` にする |
 | Token hook | `oauth2.token_hook` に hook の URL を設定する。hook への呼び出しには API キーの認証を付けられる |
 | トップレベルのクレーム | `oauth2.allowed_top_level_claims: [act]`、必要なら `mirror_top_level_claims: false` |
@@ -547,6 +609,58 @@ sequenceDiagram
 | 自作の STS + Hydra の jwt-bearer（本案） | 発行者を Hydra 1 つに保ちたい。委任ポリシーを Keto など手元の仕組みで細かく書きたい |
 | 既製品の STS を足す | 発行者が 2 つになってもよい。STS の実装と保守を持ちたくない |
 | IdP ごと既製品に替える | Kratos + Hydra にこだわらない。認証と交換を 1 つの製品にまとめたい |
+
+## 自作する STS の中身
+
+本案で自作する STS は、一言でいうと「**交換を受け付けて確かめ、Hydra にトークンを発行させる仲介役**」です。自分ではアクセストークンを発行せず、ユーザーやセッションも持ちません。
+
+### やること
+
+| # | 機能 | 中身 |
+|---|---|---|
+| 1 | 交換の窓口 | `POST /token`（RFC 8693）。フォームを解釈し、呼んできたエージェントのクライアント認証（`private_key_jwt`）を行う |
+| 2 | トークンの検証 | `subject_token` と `actor_token` を Hydra の JWKS（キャッシュ）で検証する。`iss`・`exp`・`aud` |
+| 3 | ポリシー判定 | Keto に委任してよいかを問い合わせる。スコープが元より広がっていないか、委任の深さが上限以内かを確かめる。`actor_token` なし（なりすまし）は拒否する |
+| 4 | assertion の作成 | `sub`・`act`・`jti`・60 秒の寿命を入れた JWT を、KMS の鍵で署名する |
+| 5 | Hydra の呼び出し | jwt-bearer grant と `audience` パラメータで、下流宛てのトークンを受け取る |
+| 6 | token hook | Hydra から呼ばれ、assertion から `act` を取り出して返す。おかしければ 403 を返して発行を止める |
+| 7 | 応答 | RFC 8693 の形で返す。応答には `access_token`・`issued_token_type`・`token_type` が必須で、`expires_in` も返す。発行できない宛先には `invalid_target` を返す |
+| 8 | 監査と観測 | 交換ごとに subject・actor・宛先・判定結果をログに残す。メトリクスとトレースも取る |
+| 9 | 鍵の運用 | 署名鍵を KMS で管理し、trust relationship の追加と削除でローテーションする |
+| (10) | 委任の登録 API | ユーザー不在時の委任（後述の「発展」）をやる場合だけ |
+
+1 回の交換の中で、STS は次の順に処理します。どこかで落ちたら、その場でエラーを返します。
+
+```mermaid
+flowchart TD
+    R["POST /token<br/>（RFC 8693）"] --> C1{"クライアント認証<br/>private_key_jwt"}
+    C1 -- NG --> E1["401 invalid_client"]
+    C1 -- OK --> C2{"subject_token と actor_token を<br/>Hydra の JWKS で検証"}
+    C2 -- "actor_token なし" --> E2["400 invalid_request<br/>（なりすましは拒否）"]
+    C2 -- NG --> E3["400 invalid_request"]
+    C2 -- OK --> C3{"Keto: 委任してよいか<br/>スコープは広がっていないか<br/>委任の深さは上限以内か"}
+    C3 -- "宛先が不可" --> E4["400 invalid_target"]
+    C3 -- "スコープが不可" --> E5["400 invalid_scope"]
+    C3 -- OK --> A["assertion を作り<br/>KMS で署名"]
+    A --> H["Hydra に jwt-bearer<br/>（audience 付き）"]
+    H --> K["Hydra が token hook を呼ぶ<br/>→ STS が act を返す"]
+    K --> L["監査ログに記録"]
+    L --> OK["200<br/>access_token, issued_token_type,<br/>token_type, expires_in"]
+```
+
+### 規模の感覚
+
+ここは見積もりです。
+
+- **コード量**：Go で 1,000〜2,000 行程度に、テストが別につく見込みです。暗号まわり（JWT・JWKS・KMS）は既存のライブラリに任せるので、自分で書くのは検証とポリシーの組み立てがほとんどです
+- **状態**：基本的に持ちません。`jti` の再利用防止は Hydra がやってくれるので、STS は横に並べるだけで増やせます。状態が要るのは、委任の記録（10）を持つ場合だけです
+- **性能**：1 回の交換で Keto と Hydra（と token hook）を往復します。Uber は STS の交換 API で P99 40ms 未満を出しているので、それが目安になります
+
+### 重いのはコードより運用
+
+- **署名鍵**：trust relationship で任意の subject を許しているので、STS の鍵は「全ユーザーのトークンを引き出せる鍵」です。KMS から出さず、ローテーションを自動化します
+- **可用性**：エージェントの呼び出しはすべて STS を通るので、STS が止まるとエージェントが全部止まります。冗長化が前提です
+- **Hydra の admin API の権限**：trust relationship の追加と削除には admin API が要ります。この権限は STS 本体ではなく、ローテーションの仕組みにだけ持たせます
 
 ## 発展：ユーザーがいないときの委任
 
